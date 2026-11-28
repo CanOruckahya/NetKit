@@ -1,0 +1,141 @@
+<!DOCTYPE html>
+<html lang="tr">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>NetKit — Network Engineering Toolkit</title>
+  <link rel="icon" href="/static/favicon.ico" type="image/x-icon">
+  <script>
+    (function () {
+      try {
+        var params = new URLSearchParams(window.location.search);
+        var qTheme = params.get('theme');
+        if (qTheme === 'dark' || qTheme === 'light') localStorage.setItem('netkit_theme', qTheme);
+        var qLang = params.get('lang');
+        if (qLang === 'tr' || qLang === 'en') localStorage.setItem('netkit_lang', qLang);
+        var theme = localStorage.getItem('netkit_theme') || 'light';
+        if (theme === 'dark') document.documentElement.setAttribute('data-theme', 'dark');
+        var lang = localStorage.getItem('netkit_lang') || 'tr';
+        document.documentElement.setAttribute('lang', lang);
+      } catch (e) {}
+    })();
+  </script>
+  <link rel="stylesheet" href="/static/css/styles.css">
+</head>
+<body>
+  <div class="app-shell">
+    <div id="sidebar-backdrop" class="sidebar-backdrop" aria-hidden="true"></div>
+
+    <aside id="sidebar" class="sidebar" aria-label="Navigation">
+      <div class="sidebar-header">
+        <a href="#dashboard" class="brand" id="brand-home">
+          <span class="brand-icon" aria-hidden="true">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <rect x="2" y="2" width="20" height="8" rx="2" ry="2"></rect>
+              <rect x="2" y="14" width="20" height="8" rx="2" ry="2"></rect>
+              <line x1="6" y1="6" x2="6.01" y2="6"></line>
+              <line x1="6" y1="18" x2="6.01" y2="18"></line>
+            </svg>
+          </span>
+          <span class="brand-name">NetKit</span>
+          <span class="brand-version">v1.0</span>
+        </a>
+        <button type="button" id="sidebar-close-btn" class="icon-btn mobile-only" aria-label="Close menu">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <line x1="18" y1="6" x2="6" y2="18"></line>
+            <line x1="6" y1="6" x2="18" y2="18"></line>
+          </svg>
+        </button>
+      </div>
+
+      <div class="sidebar-search-wrap">
+        <button type="button" id="cmd-trigger" class="cmd-trigger">
+          <span class="cmd-trigger-left">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <circle cx="11" cy="11" r="8"></circle>
+              <line x1="21" y1="21" x2="16.65" y2="16.65"></line>
+            </svg>
+            <span id="cmd-trigger-label">Hızlı Ara...</span>
+          </span>
+          <kbd class="kbd">Ctrl+K</kbd>
+        </button>
+      </div>
+
+      <div class="sidebar-scroll">
+        <div id="pinned-nav" class="nav-group hidden"></div>
+        <nav id="sidebar-nav" class="sidebar-nav" aria-label="Tools"></nav>
+      </div>
+
+      <div class="sidebar-footer">
+        <div class="segmented-pill" id="lang-toggle" role="group" aria-label="Language">
+          <button type="button" class="seg-btn" data-lang="tr">TR</button>
+          <button type="button" class="seg-btn" data-lang="en">EN</button>
+        </div>
+        <button type="button" id="theme-toggle" class="theme-btn" title="Toggle theme">
+          <span id="theme-icon"></span>
+          <span id="theme-label">Dark</span>
+        </button>
+      </div>
+    </aside>
+
+    <div class="main-shell">
+      <header class="topbar">
+        <div class="topbar-left">
+          <button type="button" id="mobile-menu-btn" class="icon-btn mobile-only" aria-label="Open menu">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <line x1="3" y1="12" x2="21" y2="12"></line>
+              <line x1="3" y1="6" x2="21" y2="6"></line>
+              <line x1="3" y1="18" x2="21" y2="18"></line>
+            </svg>
+          </button>
+          <div class="topbar-titles">
+            <h1 id="tool-title" class="tool-title">NetKit</h1>
+            <p id="tool-subtitle" class="tool-subtitle"></p>
+          </div>
+        </div>
+        <div class="topbar-right">
+          <span id="topbar-badge" class="pill hidden"></span>
+          <button type="button" id="pin-btn" class="icon-btn pin-btn" aria-label="Pin tool" title="Pin tool">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2"></polygon>
+            </svg>
+          </button>
+        </div>
+      </header>
+
+      <main class="workspace">
+        <div id="tool-view" class="tool-view"></div>
+      </main>
+    </div>
+  </div>
+
+  <!-- Command Palette Modal -->
+  <div id="cmd-palette" class="cmd-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="cmd-input">
+    <div class="cmd-modal">
+      <div class="cmd-input-row">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+          <circle cx="11" cy="11" r="8"></circle>
+          <line x1="21" y1="21" x2="16.65" y2="16.65"></line>
+        </svg>
+        <input type="text" id="cmd-input" class="cmd-input" autocomplete="off" spellcheck="false" placeholder="Araç ara veya IP / CIDR / MAC / Domain / URL yapıştır...">
+        <kbd class="kbd">ESC</kbd>
+      </div>
+      <div id="cmd-results" class="cmd-results"></div>
+      <div class="cmd-footer">
+        <span><kbd class="kbd">↑↓</kbd> <span data-i18n="cmd_nav">Gezin</span></span>
+        <span><kbd class="kbd">Enter</kbd> <span data-i18n="cmd_open">Aç</span></span>
+        <span><kbd class="kbd">Esc</kbd> <span data-i18n="cmd_close">Kapat</span></span>
+      </div>
+    </div>
+  </div>
+
+  <div id="toast-container" class="toast-container" aria-live="polite"></div>
+
+  <script src="/static/js/i18n.js"></script>
+  <script src="/static/js/utils.js"></script>
+  <script src="/static/js/tools_calc.js"></script>
+  <script src="/static/js/tools_scan.js"></script>
+  <script src="/static/js/tools_query.js"></script>
+  <script src="/static/js/app.js"></script>
+</body>
+</html>
