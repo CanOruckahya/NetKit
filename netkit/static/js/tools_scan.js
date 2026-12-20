@@ -88,6 +88,48 @@
     load();
   }
 
+  function renderVendorCell(r) {
+    if (!r.vendor && !r.is_randomized_mac) return '<span class="muted">—</span>';
+    if (r.is_randomized_mac) {
+      return '<span class="pill pill-neutral" title="' + esc(r.vendor || '') + '">' + esc(t('private_mac')) + '</span>';
+    }
+    return '<span>' + esc(r.vendor) + '</span>';
+  }
+
+  function renderDeviceCell(r) {
+    var parts = [];
+    if (r.device_type) {
+      var cls = 'pill-neutral';
+      if (r.is_self_hosted || r.device_type === 'Self-Hosted') cls = 'pill-emerald';
+      else if (r.device_type === 'Router / Gateway' || r.device_type === 'NAS / Storage') cls = 'pill-indigo';
+      else if (r.device_type === 'This PC' || r.device_type === 'Printer') cls = 'pill-amber';
+      parts.push('<span class="pill ' + cls + '">' + esc(r.device_type) + '</span>');
+    }
+    if (r.os_hint && r.device_type !== 'This PC') {
+      parts.push('<span class="muted" style="font-size:11px;margin-left:4px">' + esc(r.os_hint) + '</span>');
+    }
+    var services = r.services || [];
+    if (services.length) {
+      var svcHtml = services.slice(0, 6).map(function (s) {
+        var label = esc(s.name + ' :' + s.port);
+        var scls = s.self_hosted ? 'pill-emerald' : 'pill-neutral';
+        if (s.url) {
+          return '<a href="' + esc(s.url) + '" target="_blank" rel="noopener noreferrer" class="pill ' + scls + '" style="text-decoration:none;font-size:10.5px">' + label + ' ↗</a>';
+        }
+        return '<span class="pill ' + scls + '" style="font-size:10.5px">' + label + '</span>';
+      }).join(' ');
+      parts.push('<div style="display:flex;flex-wrap:wrap;gap:4px;margin-top:4px">' + svcHtml + '</div>');
+    }
+    return parts.length ? parts.join('') : '<span class="muted">—</span>';
+  }
+
+  function matchesHostQuery(r, q) {
+    if (!q) return true;
+    var svcs = (r.services || []).map(function (s) { return s.name + ' ' + s.port; }).join(' ');
+    var hay = [r.ip, r.mac, r.vendor, r.hostname, r.device_type, r.os_hint, svcs].filter(Boolean).join(' ').toLowerCase();
+    return hay.indexOf(q) !== -1;
+  }
+
   /* 2. Ping Scanner (SSE) */
   function renderPingScan(container, ctx) {
     var initVal = (ctx && ctx.prefill) || '192.168.1.0/24';
@@ -95,6 +137,7 @@
     var results = [];
     var totalCount = 0;
     var activeCount = 0;
+    var selfHostedCount = 0;
 
     function stopStream() {
       if (stream) { stream.cancel(); stream = null; }
@@ -118,31 +161,38 @@
             '<input id="ps-threads" type="range" min="10" max="128" value="50"></div>' +
           '<div class="field"><label class="field-label">' + esc(t('timeout_s')) + ': <span id="ps-to-val" class="mono">0.5</span></label>' +
             '<input id="ps-timeout" type="range" min="0.2" max="3.0" step="0.1" value="0.5"></div>' +
+          '<label class="checkbox-label"><input id="ps-enrich" type="checkbox" checked> ' + esc(t('detect_devices')) + '</label>' +
           '<label class="checkbox-label"><input id="ps-active-only" type="checkbox" checked> ' + esc(t('active_only')) + '</label>' +
+          '<label class="checkbox-label"><input id="ps-self-only" type="checkbox"> ' + esc(t('self_hosted_only')) + '</label>' +
         '</div>' +
       '</div>' +
       '<div class="kpi-strip">' +
         '<div class="kpi-card"><div class="kpi-label">' + esc(t('total')) + '</div><div id="ps-k-total" class="kpi-value mono">0</div></div>' +
         '<div class="kpi-card"><div class="kpi-label">' + esc(t('active')) + '</div><div id="ps-k-active" class="kpi-value mono" style="color:var(--emerald)">0</div></div>' +
+        '<div class="kpi-card"><div class="kpi-label">' + esc(t('self_hosted')) + '</div><div id="ps-k-sh" class="kpi-value mono" style="color:var(--accent)">0</div></div>' +
         '<div class="kpi-card"><div class="kpi-label">' + esc(t('offline')) + '</div><div id="ps-k-off" class="kpi-value mono">0</div></div>' +
       '</div>' +
       '<div class="progress-track"><div id="ps-prog" class="progress-fill"></div></div>' +
       '<div class="card">' +
-        '<div class="card-header">' +
+        '<div class="card-header" style="flex-wrap:wrap;gap:8px">' +
           '<h3 class="card-title" id="ps-status-label">' + esc(t('no_data')) + '</h3>' +
-          '<div style="display:flex;gap:6px">' +
+          '<div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center">' +
+            '<input id="ps-filter" class="input input-sm" style="width:210px" placeholder="' + esc(t('filter_hosts')) + '">' +
             '<button id="ps-copy-ips" class="btn btn-sm" type="button">' + esc(t('copy_all')) + '</button>' +
             '<button id="ps-csv" class="btn btn-sm" type="button">' + esc(t('export_csv')) + '</button>' +
             '<button id="ps-json" class="btn btn-sm" type="button">' + esc(t('export_json')) + '</button>' +
           '</div>' +
         '</div>' +
-        '<div class="table-wrap"><table><thead><tr><th>IP</th><th>' + esc(t('status')) + '</th><th>RTT</th><th>TTL</th><th>Hostname</th></tr></thead>' +
+        '<div class="table-wrap"><table><thead><tr><th>IP</th><th>' + esc(t('status')) + '</th><th>RTT / TTL</th><th>MAC</th><th>' + esc(t('vendor')) + '</th><th>' + esc(t('device_services')) + '</th><th>Hostname</th></tr></thead>' +
         '<tbody id="ps-tbody"></tbody></table></div>' +
       '</div>';
 
     var thEl = document.getElementById('ps-threads');
     var toEl = document.getElementById('ps-timeout');
+    var enrichEl = document.getElementById('ps-enrich');
     var activeOnlyEl = document.getElementById('ps-active-only');
+    var selfOnlyEl = document.getElementById('ps-self-only');
+    var filterEl = document.getElementById('ps-filter');
     var tbody = document.getElementById('ps-tbody');
 
     thEl.addEventListener('input', function () { document.getElementById('ps-th-val').textContent = thEl.value; });
@@ -153,19 +203,31 @@
 
     function redrawTable() {
       var only = activeOnlyEl.checked;
-      var filtered = only ? results.filter(function (r) { return r.alive; }) : results;
+      var shOnly = selfOnlyEl.checked;
+      var q = filterEl.value.trim().toLowerCase();
+      var filtered = results.filter(function (r) {
+        if (only && !r.alive) return false;
+        if (shOnly && !r.is_self_hosted) return false;
+        return matchesHostQuery(r, q);
+      });
       tbody.innerHTML = filtered.map(function (r) {
         var pill = r.alive ? '<span class="pill pill-emerald">' + esc(t('active')) + '</span>' : '<span class="pill pill-neutral">' + esc(t('offline')) + '</span>';
+        var rttText = r.rtt_ms !== null && r.rtt_ms !== undefined ? esc(r.rtt_ms) + ' ms' : '—';
+        var ttlText = r.ttl !== null && r.ttl !== undefined ? ' <span class="muted">(' + esc(r.ttl) + ')</span>' : '';
         return '<tr>' +
           '<td class="mono"><strong>' + esc(r.ip) + '</strong></td>' +
           '<td>' + pill + '</td>' +
-          '<td class="mono">' + (r.rtt_ms !== null && r.rtt_ms !== undefined ? esc(r.rtt_ms) + ' ms' : '—') + '</td>' +
-          '<td class="mono">' + (r.ttl !== null && r.ttl !== undefined ? esc(r.ttl) : '—') + '</td>' +
+          '<td class="mono">' + rttText + ttlText + '</td>' +
+          '<td class="mono" style="white-space:nowrap">' + esc(r.mac || '—') + '</td>' +
+          '<td>' + renderVendorCell(r) + '</td>' +
+          '<td style="min-width:170px">' + renderDeviceCell(r) + '</td>' +
           '<td class="mono">' + esc(r.hostname || '—') + '</td>' +
         '</tr>';
       }).join('');
     }
     activeOnlyEl.addEventListener('change', redrawTable);
+    selfOnlyEl.addEventListener('change', redrawTable);
+    filterEl.addEventListener('input', redrawTable);
 
     function start() {
       stopStream();
@@ -174,9 +236,11 @@
       results = [];
       totalCount = 0;
       activeCount = 0;
+      selfHostedCount = 0;
       tbody.innerHTML = '';
       document.getElementById('ps-k-total').textContent = '0';
       document.getElementById('ps-k-active').textContent = '0';
+      document.getElementById('ps-k-sh').textContent = '0';
       document.getElementById('ps-k-off').textContent = '0';
       document.getElementById('ps-prog').style.width = '0%';
       document.getElementById('ps-start').disabled = true;
@@ -185,7 +249,8 @@
 
       var url = '/api/stream/ping-scan?target=' + encodeURIComponent(target) +
         '&threads=' + encodeURIComponent(thEl.value) +
-        '&timeout=' + encodeURIComponent(toEl.value);
+        '&timeout=' + encodeURIComponent(toEl.value) +
+        '&enrich=' + (enrichEl.checked ? '1' : '0');
 
       stream = U.createStreamJob(url, {
         onStart: function (p) {
@@ -194,11 +259,15 @@
         },
         onItem: function (item) {
           results.push(item);
-          if (item.alive) activeCount++;
+          if (item.alive) {
+            activeCount++;
+            if (item.is_self_hosted) selfHostedCount++;
+          }
           var done = results.length;
           var tot = item.total || totalCount || done;
           document.getElementById('ps-k-total').textContent = String(tot);
           document.getElementById('ps-k-active').textContent = String(activeCount);
+          document.getElementById('ps-k-sh').textContent = String(selfHostedCount);
           document.getElementById('ps-k-off').textContent = String(done - activeCount);
           document.getElementById('ps-prog').style.width = Math.min(100, Math.round((done / Math.max(1, tot)) * 100)) + '%';
           redrawTable();
@@ -223,11 +292,16 @@
     });
     document.getElementById('ps-target').addEventListener('keydown', function (e) { if (e.key === 'Enter') start(); });
     document.getElementById('ps-copy-ips').addEventListener('click', function () {
-      U.copyText(results.filter(function (r) { return r.alive; }).map(function (r) { return r.ip; }).join('\n'));
+      U.copyText(results.filter(function (r) { return r.alive; }).map(function (r) {
+        return [r.ip, r.mac || '', r.vendor || '', r.device_type || '', r.hostname || ''].join('\t');
+      }).join('\n'));
     });
     document.getElementById('ps-csv').addEventListener('click', function () {
-      U.exportCsv('ping_scan.csv', ['IP', 'Alive', 'RTT_ms', 'TTL', 'Hostname'],
-        results.map(function (r) { return [r.ip, r.alive, r.rtt_ms, r.ttl, r.hostname]; }));
+      U.exportCsv('ping_scan.csv', ['IP', 'Alive', 'RTT_ms', 'TTL', 'MAC', 'Vendor', 'DeviceType', 'SelfHosted', 'Services', 'Hostname'],
+        results.map(function (r) {
+          var svcs = (r.services || []).map(function (s) { return s.name + ':' + s.port; }).join('; ');
+          return [r.ip, r.alive, r.rtt_ms, r.ttl, r.mac || '', r.vendor || '', r.device_type || '', r.is_self_hosted ? 'true' : 'false', svcs, r.hostname || ''];
+        }));
     });
     document.getElementById('ps-json').addEventListener('click', function () {
       U.exportJson('ping_scan.json', results);
@@ -385,24 +459,53 @@
           '<button id="arp-start" class="btn btn-primary" type="button">' + esc(t('start')) + '</button>' +
           '<button id="arp-stop" class="btn btn-danger" type="button" disabled>' + esc(t('stop')) + '</button>' +
         '</div>' +
+        '<div class="chips-row" style="justify-content:flex-start">' +
+          '<label class="checkbox-label"><input id="arp-enrich" type="checkbox" checked> ' + esc(t('detect_devices')) + '</label>' +
+          '<label class="checkbox-label"><input id="arp-self-only" type="checkbox"> ' + esc(t('self_hosted_only')) + '</label>' +
+        '</div>' +
       '</div>' +
       '<div class="progress-track"><div id="arp-prog" class="progress-fill"></div></div>' +
       '<div class="card">' +
-        '<div class="card-header">' +
+        '<div class="card-header" style="flex-wrap:wrap;gap:8px">' +
           '<h3 class="card-title" id="arp-status">' + esc(t('no_data')) + '</h3>' +
-          '<div style="display:flex;gap:6px">' +
+          '<div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center">' +
+            '<input id="arp-filter" class="input input-sm" style="width:210px" placeholder="' + esc(t('filter_hosts')) + '">' +
             '<button id="arp-csv" class="btn btn-sm" type="button">' + esc(t('export_csv')) + '</button>' +
             '<button id="arp-json" class="btn btn-sm" type="button">' + esc(t('export_json')) + '</button>' +
           '</div>' +
         '</div>' +
-        '<div class="table-wrap"><table><thead><tr><th>IP</th><th>MAC</th><th>OUI Vendor</th><th>Hostname</th></tr></thead>' +
+        '<div class="table-wrap"><table><thead><tr><th>IP</th><th>MAC</th><th>' + esc(t('vendor')) + '</th><th>' + esc(t('device_services')) + '</th><th>Hostname</th></tr></thead>' +
         '<tbody id="arp-tbody"></tbody></table></div>' +
       '</div>';
+
+    var enrichEl = document.getElementById('arp-enrich');
+    var shOnlyEl = document.getElementById('arp-self-only');
+    var filterEl = document.getElementById('arp-filter');
+    var tbody = document.getElementById('arp-tbody');
+
+    function redraw() {
+      var shOnly = shOnlyEl.checked;
+      var q = filterEl.value.trim().toLowerCase();
+      var list = rows.filter(function (r) {
+        if (shOnly && !r.is_self_hosted) return false;
+        return matchesHostQuery(r, q);
+      });
+      tbody.innerHTML = list.map(function (it) {
+        return '<tr>' +
+          '<td class="mono"><strong>' + esc(it.ip) + '</strong></td>' +
+          '<td class="mono" style="white-space:nowrap">' + esc(it.mac || '—') + '</td>' +
+          '<td>' + renderVendorCell(it) + '</td>' +
+          '<td style="min-width:170px">' + renderDeviceCell(it) + '</td>' +
+          '<td class="mono">' + esc(it.hostname || '—') + '</td>' +
+        '</tr>';
+      }).join('');
+    }
+    shOnlyEl.addEventListener('change', redraw);
+    filterEl.addEventListener('input', redraw);
 
     function start() {
       stopStream();
       rows = [];
-      var tbody = document.getElementById('arp-tbody');
       tbody.innerHTML = '';
       document.getElementById('arp-prog').style.width = '0%';
       document.getElementById('arp-start').disabled = true;
@@ -410,7 +513,8 @@
       document.getElementById('arp-status').textContent = t('running');
 
       var target = document.getElementById('arp-target').value.trim();
-      var url = '/api/stream/arp-scan?threads=50' + (target ? '&target=' + encodeURIComponent(target) : '');
+      var url = '/api/stream/arp-scan?threads=50&enrich=' + (enrichEl.checked ? '1' : '0') +
+        (target ? '&target=' + encodeURIComponent(target) : '');
 
       stream = U.createStreamJob(url, {
         onItem: function (it) {
@@ -418,13 +522,7 @@
           document.getElementById('arp-prog').style.width = Math.min(100, pct) + '%';
           if (it.alive || it.mac) {
             rows.push(it);
-            var tr = document.createElement('tr');
-            tr.innerHTML =
-              '<td class="mono"><strong>' + esc(it.ip) + '</strong></td>' +
-              '<td class="mono">' + esc(it.mac || '—') + '</td>' +
-              '<td>' + esc(it.vendor || '—') + '</td>' +
-              '<td class="mono">' + esc(it.hostname || '—') + '</td>';
-            tbody.appendChild(tr);
+            redraw();
             document.getElementById('arp-status').textContent = t('active') + ': ' + rows.length;
           }
         },
@@ -447,8 +545,11 @@
       document.getElementById('arp-status').textContent = t('cancelled');
     });
     document.getElementById('arp-csv').addEventListener('click', function () {
-      U.exportCsv('arp_scan.csv', ['IP', 'MAC', 'Vendor', 'Hostname'],
-        rows.map(function (r) { return [r.ip, r.mac, r.vendor, r.hostname]; }));
+      U.exportCsv('arp_scan.csv', ['IP', 'MAC', 'Vendor', 'DeviceType', 'SelfHosted', 'Services', 'Hostname'],
+        rows.map(function (r) {
+          var svcs = (r.services || []).map(function (s) { return s.name + ':' + s.port; }).join('; ');
+          return [r.ip, r.mac, r.vendor, r.device_type || '', r.is_self_hosted ? 'true' : 'false', svcs, r.hostname || ''];
+        }));
     });
     document.getElementById('arp-json').addEventListener('click', function () {
       U.exportJson('arp_scan.json', rows);

@@ -230,7 +230,8 @@ def create_app() -> Flask:
         target = request.args.get("target", "")
         threads = int(request.args.get("threads", 50))
         timeout = float(request.args.get("timeout", 0.5))
-        return _sse_response(lambda ev: scanner.stream_ping_scan(target, threads, timeout, ev))
+        enrich = request.args.get("enrich", "1") not in ("0", "false", "False")
+        return _sse_response(lambda ev: scanner.stream_ping_scan(target, threads, timeout, enrich, ev))
 
     @app.route("/api/stream/port-scan", methods=["GET"])
     def stream_ports() -> Response:
@@ -246,7 +247,8 @@ def create_app() -> Flask:
     def stream_arp() -> Response:
         target = request.args.get("target", "")
         threads = int(request.args.get("threads", 50))
-        return _sse_response(lambda ev: scanner.stream_arp_scan(target, threads, ev))
+        enrich = request.args.get("enrich", "1") not in ("0", "false", "False")
+        return _sse_response(lambda ev: scanner.stream_arp_scan(target, threads, enrich, ev))
 
     @app.route("/api/stream/game-ping", methods=["GET"])
     def stream_games() -> Response:

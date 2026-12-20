@@ -205,23 +205,270 @@ def _fast_rdns(ip: str) -> str | None:
         return None
 
 
+# Fast TCP signature probes run only on alive hosts during Ping/ARP discovery.
+# Tuple format: (port, label, url_scheme_or_none, is_self_hosted_signature)
+DEVICE_PROBE_PORTS: tuple[tuple[int, str, str | None, bool], ...] = (
+    # Dedicated self-hosted / homelab services
+    (8006, "Proxmox VE", "https", True),
+    (8123, "Home Assistant", "http", True),
+    (32400, "Plex", "http", True),
+    (8096, "Jellyfin", "http", True),
+    (9000, "Portainer/Web", "http", True),
+    (9443, "Portainer", "https", True),
+    (3000, "Grafana/Web", "http", True),
+    (5000, "Synology/App", "http", True),
+    (5001, "Synology DSM", "https", True),
+    (2375, "Docker API", None, True),
+    (1883, "MQTT", None, True),
+    # General / OS / Network services
+    (80, "HTTP", "http", False),
+    (443, "HTTPS", "https", False),
+    (8080, "Web UI", "http", False),
+    (8443, "Web UI", "https", False),
+    (22, "SSH", None, False),
+    (53, "DNS", None, False),
+    (445, "SMB", None, False),
+    (3389, "RDP", None, False),
+    (8291, "MikroTik", None, False),
+    (9100, "Printer", None, False),
+    (631, "IPP Printer", "http", False),
+)
+
+_SELF_HOSTED_VENDORS = (
+    "raspberry pi",
+    "synology",
+    "qnap",
+    "asustor",
+    "vmware",
+    "virtualbox",
+    "oracle",
+    "proxmox",
+    "xensource",
+    "hyper-v",
+    "qemu",
+)
+
+
+def _build_local_network_context() -> dict[str, Any]:
+    self_ips: dict[str, str] = {}
+    gateways: set[str] = set()
+    try:
+        data = win_net.get_local_interfaces_and_routes()
+        for iface in data.get("interfaces", []):
+            mac = iface.get("mac") or ""
+            for v4 in iface.get("ipv4", []):
+                ip = v4.get("ip")
+                if ip:
+                    self_ips[ip] = mac
+            for gw in iface.get("gateways", []):
+                if gw:
+                    gateways.add(gw)
+    except Exception:
+        pass
+    return {"self_ips": self_ips, "gateways": gateways}
+
+
+def _check_tcp_port(ip: str, port: int, timeout: float = 0.18) -> bool:
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    sock.settimeout(timeout)
+    try:
+        return sock.connect_ex((ip, port)) == 0
+    except Exception:
+        return False
+    finally:
+        sock.close()
+
+
+def _probe_device_services(ip: str, timeout: float = 0.18) -> list[dict[str, Any]]:
+    open_services: list[dict[str, Any]] = []
+    with ThreadPoolExecutor(max_workers=len(DEVICE_PROBE_PORTS)) as pool:
+        futs = {
+            pool.submit(_check_tcp_port, ip, port, timeout): (port, label, scheme, is_sh)
+            for port, label, scheme, is_sh in DEVICE_PROBE_PORTS
+        }
+        for fut in as_completed(futs):
+            port, label, scheme, is_sh = futs[fut]
+            try:
+                if fut.result():
+                    url = f"{scheme}://{ip}:{port}" if scheme else None
+                    if scheme == "http" and port == 80:
+                        url = f"http://{ip}"
+                    elif scheme == "https" and port == 443:
+                        url = f"https://{ip}"
+                    open_services.append({
+                        "port": port,
+                        "name": label,
+                        "scheme": scheme,
+                        "url": url,
+                        "self_hosted": is_sh,
+                    })
+            except Exception:
+                pass
+    open_services.sort(key=lambda s: (0 if s["self_hosted"] else 1, s["port"]))
+    return open_services
+
+
+def _ttl_to_os_hint(ttl: int | None) -> str | None:
+    if ttl is None or ttl <= 0:
+        return None
+    if ttl <= 64:
+        return "Linux / macOS / IoT"
+    if ttl <= 128:
+        return "Windows"
+    return "Network OS"
+
+
+def classify_device(
+    ip: str,
+    mac: str | None,
+    vendor: str | None,
+    hostname: str | None,
+    ttl: int | None,
+    open_services: list[dict[str, Any]] | None,
+    local_ctx: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    services = open_services or []
+    ports = {int(s["port"]) for s in services}
+    ctx = local_ctx or {}
+    self_ips = ctx.get("self_ips") or {}
+    gateways = ctx.get("gateways") or set()
+
+    vendor_low = (vendor or "").lower()
+    randomized = bool(mac and mac_wol.is_randomized_mac(mac))
+    os_hint = _ttl_to_os_hint(ttl)
+
+    is_gateway = ip in gateways
+    is_self_pc = ip in self_ips or ip == "127.0.0.1"
+    is_nas_vendor = any(k in vendor_low for k in ("synology", "qnap", "asustor"))
+    is_sh_vendor = any(k in vendor_low for k in _SELF_HOSTED_VENDORS)
+    has_dedicated_sh = any(s.get("self_hosted") for s in services)
+    has_web = bool(ports & {80, 443, 8080, 8443})
+
+    is_self_hosted = False
+    if not is_gateway:
+        if has_dedicated_sh:
+            is_self_hosted = True
+        elif 53 in ports and has_web:
+            # Typical Pi-hole / AdGuard Home DNS box
+            is_self_hosted = True
+        elif 22 in ports and has_web:
+            is_self_hosted = True
+        elif is_sh_vendor and len(ports) > 0:
+            is_self_hosted = True
+
+    if is_self_pc:
+        device_type = "This PC"
+    elif is_gateway or 8291 in ports:
+        device_type = "Router / Gateway"
+    elif is_nas_vendor or bool(ports & {5000, 5001}):
+        device_type = "NAS / Storage"
+    elif bool(ports & {9100, 631}):
+        device_type = "Printer"
+    elif is_self_hosted:
+        device_type = "Self-Hosted"
+    elif 3389 in ports or 445 in ports or (ttl is not None and 65 <= ttl <= 128):
+        device_type = "Windows PC"
+    elif 22 in ports:
+        device_type = "Linux / Server"
+    elif 1883 in ports or any(k in vendor_low for k in ("espressif", "tuya", "sonos", "signify", "philips")):
+        device_type = "IoT / Smart Home"
+    elif randomized:
+        device_type = "Private / Mobile"
+    else:
+        device_type = "Host"
+
+    if vendor:
+        vendor_display = vendor
+    elif randomized:
+        vendor_display = "Private / Randomized MAC"
+    else:
+        vendor_display = None
+
+    return {
+        "device_type": device_type,
+        "is_self_hosted": is_self_hosted,
+        "os_hint": os_hint,
+        "vendor_display": vendor_display,
+        "is_randomized_mac": randomized,
+    }
+
+
+def _enrich_alive_host(
+    ip: str,
+    ttl: int | None,
+    known_mac: str | None,
+    local_ctx: dict[str, Any],
+    probe_services: bool = True,
+) -> dict[str, Any]:
+    mac = known_mac
+    if not mac:
+        local_mac = local_ctx.get("self_ips", {}).get(ip)
+        if local_mac:
+            mac = local_mac
+        elif ip != "127.0.0.1":
+            try:
+                arp_res = win_net.send_arp(ip)
+                if arp_res.get("alive") and arp_res.get("mac"):
+                    mac = arp_res["mac"]
+            except Exception:
+                pass
+
+    vendor_raw = mac_wol.lookup_oui_local(mac) if mac else None
+    hostname = _fast_rdns(ip)
+    services = _probe_device_services(ip, timeout=0.18) if probe_services else []
+    info = classify_device(ip, mac, vendor_raw, hostname, ttl, services, local_ctx)
+
+    return {
+        "mac": mac,
+        "vendor": info["vendor_display"],
+        "is_randomized_mac": info["is_randomized_mac"],
+        "hostname": hostname,
+        "device_type": info["device_type"],
+        "is_self_hosted": info["is_self_hosted"],
+        "os_hint": info["os_hint"],
+        "services": services,
+    }
+
+
 def stream_ping_scan(
     target: str,
     threads: int = 50,
     timeout: float = 0.5,
+    enrich: bool = True,
     cancel_event: threading.Event | None = None,
 ) -> Iterator[dict[str, Any]]:
     ips = expand_target_ips(target, max_hosts=1024)
     total = len(ips)
     workers = max(1, min(int(threads), 128, total))
     t_out = max(0.1, min(float(timeout), 5.0))
+    local_ctx = _build_local_network_context() if enrich else {"self_ips": {}, "gateways": set()}
 
-    yield {"event": "start", "total": total, "meta": {"target": target}}
+    yield {"event": "start", "total": total, "meta": {"target": target, "enrich": enrich}}
+
+    def _probe(ip: str) -> dict[str, Any]:
+        res = win_net.icmp_ping(ip, t_out)
+        host_ip = res["ip"] or ip
+        if res["alive"] and enrich:
+            extra = _enrich_alive_host(host_ip, res["ttl"], None, local_ctx, probe_services=True)
+            return {**res, **extra, "ip": host_ip}
+        return {
+            **res,
+            "ip": host_ip,
+            "mac": None,
+            "vendor": None,
+            "is_randomized_mac": False,
+            "hostname": None,
+            "device_type": None,
+            "is_self_hosted": False,
+            "os_hint": _ttl_to_os_hint(res["ttl"]) if res["alive"] else None,
+            "services": [],
+        }
 
     active_count = 0
+    self_hosted_count = 0
     done_count = 0
     with ThreadPoolExecutor(max_workers=workers) as pool:
-        futures = {pool.submit(win_net.icmp_ping, ip, t_out): ip for ip in ips}
+        futures = {pool.submit(_probe, ip): ip for ip in ips}
         for fut in as_completed(futures):
             if cancel_event and cancel_event.is_set():
                 for f in futures:
@@ -231,23 +478,38 @@ def stream_ping_scan(
             done_count += 1
             if res["alive"]:
                 active_count += 1
+                if res.get("is_self_hosted"):
+                    self_hosted_count += 1
             yield {
                 "event": "item",
                 "data": {
                     "index": done_count,
                     "total": total,
-                    "ip": res["ip"] or futures[fut],
+                    "ip": res["ip"],
                     "alive": res["alive"],
                     "rtt_ms": res["rtt_ms"],
                     "ttl": res["ttl"],
-                    "hostname": None,
+                    "mac": res.get("mac"),
+                    "vendor": res.get("vendor"),
+                    "is_randomized_mac": res.get("is_randomized_mac", False),
+                    "hostname": res.get("hostname"),
+                    "device_type": res.get("device_type"),
+                    "is_self_hosted": res.get("is_self_hosted", False),
+                    "os_hint": res.get("os_hint"),
+                    "services": res.get("services") or [],
                 },
             }
 
     yield {
         "event": "done",
         "cancelled": bool(cancel_event and cancel_event.is_set()),
-        "summary": {"total": total, "scanned": done_count, "active": active_count, "offline": done_count - active_count},
+        "summary": {
+            "total": total,
+            "scanned": done_count,
+            "active": active_count,
+            "offline": done_count - active_count,
+            "self_hosted": self_hosted_count,
+        },
     }
 
 
@@ -345,37 +607,59 @@ def detect_default_lan_cidr() -> str:
     return "192.168.1.0/24"
 
 
-def _arp_probe_host(ip: str) -> dict[str, Any]:
+def _arp_probe_host(ip: str, local_ctx: dict[str, Any], enrich: bool = True) -> dict[str, Any]:
     res = win_net.send_arp(ip)
     if res["alive"] and res["mac"]:
-        vendor = mac_wol.lookup_oui_local(res["mac"]) or "Unknown"
+        if enrich:
+            extra = _enrich_alive_host(ip, None, res["mac"], local_ctx, probe_services=True)
+            return {"ip": ip, "alive": True, **extra}
+        vendor, randomized = mac_wol.lookup_vendor_display(res["mac"])
         hostname = _fast_rdns(ip)
         return {
             "ip": ip,
             "alive": True,
             "mac": res["mac"],
             "vendor": vendor,
+            "is_randomized_mac": randomized,
             "hostname": hostname,
+            "device_type": "Private / Mobile" if randomized else "Host",
+            "is_self_hosted": False,
+            "os_hint": None,
+            "services": [],
         }
-    return {"ip": ip, "alive": False, "mac": None, "vendor": None, "hostname": None}
+    return {
+        "ip": ip,
+        "alive": False,
+        "mac": None,
+        "vendor": None,
+        "is_randomized_mac": False,
+        "hostname": None,
+        "device_type": None,
+        "is_self_hosted": False,
+        "os_hint": None,
+        "services": [],
+    }
 
 
 def stream_arp_scan(
     target: str = "",
     threads: int = 50,
+    enrich: bool = True,
     cancel_event: threading.Event | None = None,
 ) -> Iterator[dict[str, Any]]:
     cidr = (target or "").strip() or detect_default_lan_cidr()
     ips = expand_target_ips(cidr, max_hosts=1024)
     total = len(ips)
     workers = max(1, min(int(threads), 100, total))
+    local_ctx = _build_local_network_context()
 
-    yield {"event": "start", "total": total, "meta": {"cidr": cidr}}
+    yield {"event": "start", "total": total, "meta": {"cidr": cidr, "enrich": enrich}}
 
     done_count = 0
     found_count = 0
+    self_hosted_count = 0
     with ThreadPoolExecutor(max_workers=workers) as pool:
-        futures = {pool.submit(_arp_probe_host, ip): ip for ip in ips}
+        futures = {pool.submit(_arp_probe_host, ip, local_ctx, enrich): ip for ip in ips}
         for fut in as_completed(futures):
             if cancel_event and cancel_event.is_set():
                 for f in futures:
@@ -385,6 +669,8 @@ def stream_arp_scan(
             done_count += 1
             if res["alive"]:
                 found_count += 1
+                if res.get("is_self_hosted"):
+                    self_hosted_count += 1
             yield {
                 "event": "item",
                 "data": {"index": done_count, "total": total, **res},
@@ -393,7 +679,13 @@ def stream_arp_scan(
     yield {
         "event": "done",
         "cancelled": bool(cancel_event and cancel_event.is_set()),
-        "summary": {"total": total, "scanned": done_count, "found": found_count, "cidr": cidr},
+        "summary": {
+            "total": total,
+            "scanned": done_count,
+            "found": found_count,
+            "self_hosted": self_hosted_count,
+            "cidr": cidr,
+        },
     }
 
 

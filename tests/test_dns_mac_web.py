@@ -10,7 +10,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from netkit.core import dns_wire, mac_wol, web_sec
+from netkit.core import dns_wire, mac_wol, scanner, web_sec
 
 
 class TestDnsMacWeb(unittest.TestCase):
@@ -79,6 +79,48 @@ class TestDnsMacWeb(unittest.TestCase):
         grade_w, score_w, _ = web_sec.evaluate_security_headers(weak_headers, is_https=False)
         self.assertEqual(grade_w, "F")
         self.assertEqual(score_w, 0)
+
+    def test_full_oui_db_and_randomized_mac(self) -> None:
+        self.assertGreater(len(mac_wol._OUI_DB), 20000)
+        # Randomized locally-administered MAC (0x02 bit set, not in IEEE OUI)
+        rand_res = mac_wol.lookup_mac("02:AA:BB:CC:DD:EE")
+        self.assertTrue(rand_res["is_randomized"])
+        self.assertEqual(rand_res["vendor"], "Private / Randomized MAC")
+
+        vendor, is_rand = mac_wol.lookup_vendor_display("B8:27:EB:12:34:56")
+        self.assertFalse(is_rand)
+        self.assertIn("Raspberry Pi", vendor)
+
+    def test_device_classification_and_self_hosted(self) -> None:
+        ctx = {"self_ips": {"192.168.1.50": "AA:BB:CC:DD:EE:FF"}, "gateways": {"192.168.1.1"}}
+
+        pve = scanner.classify_device(
+            "192.168.1.10", "00:50:56:11:22:33", "VMware, Inc.", "pve.local", 64,
+            [{"port": 8006, "name": "Proxmox VE", "scheme": "https", "url": "https://192.168.1.10:8006", "self_hosted": True}],
+            ctx,
+        )
+        self.assertTrue(pve["is_self_hosted"])
+        self.assertEqual(pve["device_type"], "Self-Hosted")
+        self.assertEqual(pve["os_hint"], "Linux / macOS / IoT")
+
+        gw = scanner.classify_device("192.168.1.1", "4C:5E:0C:11:22:33", "Routerboard.com", None, 64, [], ctx)
+        self.assertEqual(gw["device_type"], "Router / Gateway")
+        self.assertFalse(gw["is_self_hosted"])
+
+        win_pc = scanner.classify_device(
+            "192.168.1.25", "D8:50:E6:11:22:33", "ASUSTek", "DESKTOP-1", 128,
+            [{"port": 445, "name": "SMB", "scheme": None, "url": None, "self_hosted": False}],
+            ctx,
+        )
+        self.assertEqual(win_pc["device_type"], "Windows PC")
+        self.assertEqual(win_pc["os_hint"], "Windows")
+
+        me = scanner.classify_device("192.168.1.50", "AA:BB:CC:DD:EE:FF", None, None, 128, [], ctx)
+        self.assertEqual(me["device_type"], "This PC")
+
+        phone = scanner.classify_device("192.168.1.99", "02:11:22:33:44:55", None, None, 64, [], ctx)
+        self.assertTrue(phone["is_randomized_mac"])
+        self.assertEqual(phone["device_type"], "Private / Mobile")
 
 
 if __name__ == "__main__":
